@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
-import { actionSchema } from './native.mjs';
+import { viewerActionSchema } from './native.mjs';
 
 const assets = new Map([
   ['', ['viewer.html', 'text/html; charset=utf-8']],
@@ -51,6 +51,7 @@ export async function openViewer(native, device) {
   let origin;
   let host;
   let active;
+  let inputClosed;
   const http = createServer(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Referrer-Policy', 'no-referrer');
@@ -81,8 +82,8 @@ export async function openViewer(native, device) {
     }
     ws.handleUpgrade(req, socket, head, client => {
       active = client;
-      let checkingInput;
-      let lastCheck = 0;
+      const disconnectedInput = Promise.withResolvers();
+      inputClosed = disconnectedInput.promise;
       let lastError;
       let alive = true;
       const stream = native.stream();
@@ -91,6 +92,36 @@ export async function openViewer(native, device) {
         lastError = error;
         if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify({ error }));
       };
+      const inputs = [];
+      let draining = false;
+      let disconnected = false;
+      let touch;
+      async function drainInput() {
+        if (draining) return;
+        draining = true;
+        while (inputs.length && !disconnected) {
+          const message = inputs.shift();
+          const type = message.type;
+          if ((type === 'touch1-move' || type === 'touch1-up') && !touch) continue;
+          try {
+            if (type === 'touch1-down' && touch) {
+              await native.send({ ...touch, type: 'touch1-up' });
+              touch = undefined;
+            }
+            if (disconnected) break;
+            await native.send(message);
+            if (type === 'touch1-down' || type === 'touch1-move') touch = message;
+            if (type === 'touch1-up') touch = undefined;
+            if (lastError) status(null);
+          } catch (error) { status(error.message); }
+        }
+        if (disconnected) {
+          if (touch) await native.send({ ...touch, type: 'touch1-up' }).catch(() => {});
+          if (active === client) active = undefined;
+          disconnectedInput.resolve();
+        }
+        draining = false;
+      }
       stream.on('error', () => client.close(1011, 'Could not start stream'));
       stream.stdin.on('error', () => {});
       void sendFrames(stream.stdout, client).catch(() => {}).finally(() => {
@@ -105,24 +136,27 @@ export async function openViewer(native, device) {
       client.on('close', () => {
         clearInterval(check);
         stream.kill();
-        if (active === client) active = undefined;
+        disconnected = true;
+        inputs.length = 0;
+        void drainInput();
       });
-      client.on('message', async (data, binary) => {
-        if (binary) return;
+      client.on('message', (data, binary) => {
+        if (binary || disconnected) return;
         let parsed;
-        try { parsed = actionSchema.safeParse(JSON.parse(data.toString())); }
+        try { parsed = viewerActionSchema.safeParse(JSON.parse(data.toString())); }
         catch { return; }
         if (!parsed.success) { status('Unsupported simulator input.'); return; }
         const message = parsed.data;
-        try {
-          if (Date.now() - lastCheck > 1000) {
-            checkingInput ??= native.checkOwner().then(() => { lastCheck = Date.now(); }).finally(() => { checkingInput = undefined; });
-            await checkingInput;
-          }
-          if (client.readyState !== WebSocket.OPEN) return;
-          await native.send(message);
-          if (lastError) status(null);
-        } catch (error) { status(error.message); }
+        if (message.type === 'touch1-move' && inputs.at(-1)?.type === 'touch1-move') {
+          inputs[inputs.length - 1] = message;
+        } else if (inputs.length >= 32) {
+          // Disconnect so a dropped touch-up cannot leave input held.
+          client.terminate();
+          return;
+        } else {
+          inputs.push(message);
+        }
+        void drainInput();
       });
     });
   });
@@ -134,11 +168,12 @@ export async function openViewer(native, device) {
   origin = `http://${host}`;
   return {
     url: origin + prefix,
-    close() {
+    async close() {
       active?.terminate();
       ws.close();
       http.close();
       http.closeAllConnections();
+      await inputClosed;
     },
   };
 }

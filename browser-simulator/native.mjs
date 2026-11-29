@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { access } from 'node:fs/promises';
-import { isAbsolute, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 import { z } from 'zod';
@@ -10,7 +10,7 @@ import { baguetteEnvironment } from '../src/server/baguette-runtime.ts';
 
 const execute = promisify(execFile);
 const xcrun = '/usr/bin/xcrun';
-const inputOwner = 'com.apple.coredevice.dtuhidd.active';
+export const viewerActionSchema = inputSchema;
 export const actionSchema = z.discriminatedUnion('type', inputSchema.options.filter(option => option !== touchInputSchema));
 
 async function mappedSimulator(checkout) {
@@ -48,6 +48,49 @@ export async function resolveSimulator(checkout, simulatorName) {
   return simulator;
 }
 
+// These children handle one line at a time. A failed exchange discards the
+// child so a late reply can never be mistaken for the next command's result.
+function lineProcess(spawnChild, label, timeout) {
+  let current;
+  function close() {
+    const previous = current;
+    current = undefined;
+    previous?.lines.close();
+    previous?.child.kill();
+  }
+  function start() {
+    if (current) return current;
+    const child = spawnChild();
+    const lines = createInterface({ input: child.stdout });
+    const done = () => { if (current?.child === child) close(); };
+    child.on('error', done);
+    child.on('close', done);
+    child.stdin.on('error', done);
+    lines.on('error', done);
+    current = { child, lines };
+    return current;
+  }
+  async function query(line) {
+    const process = start();
+    const cancel = new AbortController();
+    const deadline = AbortSignal.timeout(timeout);
+    const signal = AbortSignal.any([deadline, cancel.signal]);
+    try {
+      const reply = Promise.race([
+        once(process.lines, 'line', { signal }).then(([value]) => value),
+        once(process.lines, 'close', { signal }).then(() => { throw new Error(`${label} closed.`); }),
+      ]);
+      process.child.stdin.write(line + '\n');
+      return await reply;
+    } catch (error) {
+      if (current === process) close();
+      if (deadline.aborted) throw new Error(`${label} timed out.`);
+      throw error;
+    } finally { cancel.abort(); }
+  }
+  return { start, query, close };
+}
+
 export async function simulatorNative(executable, udid) {
   await access(executable);
   const env = await baguetteEnvironment(executable, AbortSignal.timeout(8000));
@@ -57,74 +100,66 @@ export async function simulatorNative(executable, udid) {
   const run = (command, args = [], options = {}) => execute(executable, argsFor(command, args), {
     env, timeout: 15000, maxBuffer: 8 * 1024 * 1024, ...options,
   });
-  const start = (command, args = []) => {
-    const child = spawn(executable, argsFor(command, args), { env, stdio: ['pipe', 'pipe', 'pipe'] });
+  const start = (command, args, environment) => {
+    const child = spawn(command, args, { env: environment, stdio: ['pipe', 'pipe', 'pipe'] });
     child.stderr.resume();
     return child;
   };
-  const readOwner = async () => {
-    const { stdout } = await execute(xcrun, ['simctl', 'spawn', udid, 'notifyutil', '-g', inputOwner], { timeout: 5000 });
-    return stdout.trim().split(/\s+/).at(-1);
-  };
-  const checkOwner = async () => {
+  const owner = lineProcess(
+    () => start(xcrun, ['simctl', 'spawn', udid, join(dirname(executable), 'InputOwner')]),
+    'Device Hub input check', 5000,
+  );
+  const input = lineProcess(() => start(executable, argsFor('input', []), env), 'Simulator input', 6000);
+  async function readOwner() {
+    const value = await owner.query('');
+    if (value !== '0' && value !== '1') {
+      owner.close();
+      throw new Error('Could not check Device Hub input.');
+    }
+    return value;
+  }
+  async function checkOwner() {
     if (await readOwner() === '1') {
       throw new Error('Device Hub owns input. Close its window for this simulator, then reclaim input.');
     }
-  };
-  let input;
-  let queue = Promise.resolve();
+  }
+  input.start();
+  let queue = readOwner().catch(() => {});
   let queued = 0;
   let closed = false;
   let recovery;
-  function closeInput() {
-    input?.child.kill();
-    input = undefined;
-  }
   function send(message) {
     if (closed || recovery || queued >= 32) return Promise.reject(new Error('Simulator input is unavailable or busy.'));
     queued++;
     const result = queue.then(async () => {
       if (closed) throw new Error('Simulator session is closed.');
-      if (!input) {
-        const child = start('input');
-        const lines = createInterface({ input: child.stdout });
-        const done = () => { lines.close(); if (input?.child === child) input = undefined; };
-        child.on('error', done);
-        child.on('close', done);
-        child.stdin.on('error', done);
-        input = { child, lines };
+      await checkOwner();
+      if (closed) throw new Error('Simulator session is closed.');
+      const reply = await input.query(JSON.stringify(message));
+      let ack;
+      try { ack = JSON.parse(reply); }
+      catch {
+        input.close();
+        throw new Error('Simulator input returned an invalid response.');
       }
-      const current = input;
-      const cancel = new AbortController();
-      const deadline = AbortSignal.timeout(6000);
-      try {
-        const signal = AbortSignal.any([deadline, cancel.signal]);
-        const reply = Promise.race([
-          once(current.lines, 'line', { signal }).then(([line]) => JSON.parse(line)),
-          once(current.lines, 'close', { signal }).then(() => { throw new Error('Simulator input closed.'); }),
-        ]);
-        current.child.stdin.write(JSON.stringify(message) + '\n');
-        const ack = await reply;
-        if (!ack.ok) throw new Error(ack.error || 'Simulator rejected the input.');
-      } catch (error) {
-        if (input === current) closeInput();
-        if (deadline.aborted) throw new Error('Simulator input timed out.');
-        throw error;
-      } finally { cancel.abort(); }
+      if (typeof ack?.ok !== 'boolean') {
+        input.close();
+        throw new Error('Simulator input returned an invalid response.');
+      }
+      if (!ack.ok) throw new Error(ack.error || 'Simulator rejected the input.');
     });
     queue = result.catch(() => {}).finally(() => { queued--; });
     return result;
   }
   return {
-    stream: () => start('stream', ['--format', 'mjpeg', '--fps', '20', '--scale', '2']),
+    stream: () => start(executable, argsFor('stream', ['--format', 'mjpeg', '--fps', '20', '--scale', '2']), env),
     send,
-    checkOwner,
     reclaim() {
       recovery ??= (async () => {
-        if (await readOwner() !== '1') return;
         await queue;
         if (closed) throw new Error('Simulator session is closed.');
-        closeInput();
+        if (await readOwner() !== '1') return;
+        input.close();
         await run('heal', [], { timeout: 45000 });
         await checkOwner();
       })().finally(() => { recovery = undefined; });
@@ -134,6 +169,6 @@ export async function simulatorNative(executable, udid) {
       return (await run('screenshot', ['--format', 'jpg', '--scale', '2'], { encoding: 'buffer' })).stdout;
     },
     async inspect() { return JSON.parse((await run('describe-ui')).stdout); },
-    dispose() { closed = true; closeInput(); },
+    dispose() { closed = true; input.close(); owner.close(); },
   };
 }

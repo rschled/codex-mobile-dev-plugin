@@ -12,7 +12,7 @@ const cli = process.env.CODEX_CLI_PATH ?? 'codex';
 const { transport: config, enabled } = JSON.parse(execFileSync(cli, ['mcp', 'get', 'ios-simulator-browser', '--json']));
 assert.equal(enabled, true);
 const entries = await readdir(config.cwd);
-assert.ok(entries.includes('Baguette') && entries.includes('viewer.html'));
+for (const entry of ['Baguette', 'InputOwner', 'viewer.html']) assert.ok(entries.includes(entry));
 assert.ok(!entries.some(name => /android|mirror|slim|\.bundle$/i.test(name)));
 const release = JSON.parse(await readFile(join(config.cwd, 'release.json'), 'utf8'));
 assert.equal(createHash('sha256').update(await readFile(join(config.cwd, 'Baguette'))).digest('hex'), release.build.binarySha256);

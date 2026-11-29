@@ -84,29 +84,32 @@ function coordinates(event) {
   };
 }
 
+function endTouch(event) {
+  if (!dragging || (event?.pointerId !== undefined && dragging.id !== event.pointerId)) return;
+  const { point } = dragging;
+  dragging = undefined;
+  send({ type: 'touch1-up', ...(event?.type === 'pointerup' ? coordinates(event) : point) });
+}
+
 screen.addEventListener('pointerdown', event => {
   if (!connected || !event.isPrimary || event.button !== 0 || dragging) return;
   event.preventDefault();
   screen.focus({ preventScroll: true });
   screen.setPointerCapture(event.pointerId);
-  dragging = { id: event.pointerId, point: coordinates(event), clientX: event.clientX, clientY: event.clientY, time: event.timeStamp };
+  const point = coordinates(event);
+  dragging = { id: event.pointerId, point };
+  send({ type: 'touch1-down', ...point });
 });
-screen.addEventListener('pointerup', event => {
+screen.addEventListener('pointermove', event => {
   if (dragging?.id !== event.pointerId) return;
-  const { point, clientX, clientY, time } = dragging;
-  dragging = undefined;
-  if (Math.hypot(event.clientX - clientX, event.clientY - clientY) < 8) {
-    send({ type: 'tap', ...point });
-  } else {
-    const end = coordinates(event);
-    const duration = Math.min(0.5, Math.max(0.16, (event.timeStamp - time) / 1000));
-    send({ type: 'swipe', startX: point.x, startY: point.y, endX: end.x, endY: end.y, width: point.width, height: point.height, duration });
-  }
+  const point = coordinates(event);
+  dragging.point = point;
+  send({ type: 'touch1-move', ...point });
 });
-for (const event of ['pointercancel', 'lostpointercapture']) {
-  screen.addEventListener(event, e => { if (dragging?.id === e.pointerId) dragging = undefined; });
+for (const event of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+  screen.addEventListener(event, endTouch);
 }
-window.addEventListener('blur', () => { dragging = undefined; });
+window.addEventListener('blur', endTouch);
 window.addEventListener('pagehide', releaseConnection);
 window.addEventListener('pageshow', () => { if (!socket) connect(); });
 

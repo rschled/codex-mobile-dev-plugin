@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { copyFile, cp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
@@ -44,6 +45,10 @@ for (const directory of [...packageRoots].sort()) {
   for (const file of files.sort()) notices.push(await readFile(join(directory, file), 'utf8'));
 }
 await writeFile(join(plugin, 'javascript-licenses.txt'), notices.join('\n\n'));
+execFileSync('/usr/bin/xcrun', [
+  '--sdk', 'iphonesimulator', 'clang', '-target', 'arm64-apple-ios17.0-simulator',
+  '-Wall', '-Wextra', '-Werror', '-O2', join(source, 'input-owner.c'), '-o', join(plugin, 'InputOwner'),
+], { stdio: 'inherit' });
 for (const name of ['viewer.html', 'viewer.js', 'viewer.css']) await copyFile(join(source, name), join(plugin, name));
 for (const name of ['Baguette', 'LICENSE', 'third-party-licenses.txt', 'release.json']) await copyFile(join(vendor, name), join(plugin, name));
 await writeFile(join(catalog, 'marketplace.json'), JSON.stringify({
